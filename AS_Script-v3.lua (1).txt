@@ -1,0 +1,685 @@
+-- AS Script (Native ScreenGui for Mobile Executors)
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- สถานะฟังก์ชันต่างๆ
+local State = {
+    AutoFarm = false,
+    KillAura30 = false,
+    AutoCollectFruit = false,
+    AutoRandomFruit = false,
+    FruitLuckBoost = false,
+    MenuOpen = true
+}
+
+-- ตารางข้อมูลเกาะ เควส และมอนสเตอร์ตามเลเวล (รองรับการเปลี่ยนเกาะและเปลี่ยนเควสอัตโนมัติ)
+local QuestTable = {
+    {
+        MinLevel = 1,
+        MaxLevel = 9,
+        IslandName = "Starter Island",
+        QuestName = "BanditQuest1",
+        QuestLevel = 1,
+        MonsterName = "Bandit",
+        NpcCFrame = CFrame.new(1060, 16, 1547),
+        MobAreaCFrame = CFrame.new(1145, 17, 1634)
+    },
+    {
+        MinLevel = 10,
+        MaxLevel = 29,
+        IslandName = "Jungle",
+        QuestName = "JungleQuest",
+        QuestLevel = 1,
+        MonsterName = "Monkey",
+        NpcCFrame = CFrame.new(-1601, 36, 153),
+        MobAreaCFrame = CFrame.new(-1610, 21, 145)
+    },
+    {
+        MinLevel = 30,
+        MaxLevel = 59,
+        IslandName = "Jungle",
+        QuestName = "JungleQuest",
+        QuestLevel = 2,
+        MonsterName = "Gorilla",
+        NpcCFrame = CFrame.new(-1601, 36, 153),
+        MobAreaCFrame = CFrame.new(-1220, 8, -450)
+    },
+    {
+        MinLevel = 60,
+        MaxLevel = 89,
+        IslandName = "Pirate Village",
+        QuestName = "BuggyQuest1",
+        QuestLevel = 1,
+        MonsterName = "Pirate",
+        NpcCFrame = CFrame.new(-1141, 5, 3828),
+        MobAreaCFrame = CFrame.new(-1180, 15, 3920)
+    }
+}
+
+-- ฟังก์ชันช่วยหา Character และ HumanoidRootPart
+local function GetHRP()
+    local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    return char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
+end
+
+-- ฟังก์ชันดึงเลเวลผู้เล่น (รองรับหลายโครงสร้าง Data)
+local function GetPlayerLevel()
+    if LocalPlayer:FindFirstChild("Data") and LocalPlayer.Data:FindFirstChild("Level") then
+        return LocalPlayer.Data.Level.Value
+    elseif LocalPlayer:FindFirstChild("leaderstats") and LocalPlayer.leaderstats:FindFirstChild("Level") then
+        return LocalPlayer.leaderstats.Level.Value
+    end
+    return 1
+end
+
+-- เลือกเควสและเกาะตามเลเวลปัจจุบัน
+local function GetQuestByLevel()
+    local lvl = GetPlayerLevel()
+    local chosen = QuestTable[1]
+    for _, entry in ipairs(QuestTable) do
+        if lvl >= entry.MinLevel then
+            chosen = entry
+        end
+    end
+    return chosen
+end
+
+-- ตรวจสอบว่ามีเควสกำลังทำอยู่หรือไม่ (ถ้าเควสเสร็จ/UI ปิด จะคืนค่า false ทันทีเพื่อไปรับเควสใหม่)
+local function IsQuestActive()
+    local mainGui = PlayerGui:FindFirstChild("Main")
+    if mainGui and mainGui:FindFirstChild("Quest") then
+        return mainGui.Quest.Visible == true
+    end
+    return false
+end
+
+-- เคลื่อนที่แบบ Tween ไปยังพิกัดเป้าหมาย
+local function FlyTo(targetCF, speed)
+    speed = speed or 260
+    local hrp = GetHRP()
+    if not hrp then return end
+
+    local dist = (hrp.Position - targetCF.Position).Magnitude
+    if dist < 4 then
+        hrp.CFrame = targetCF
+        return
+    end
+
+    local tweenInfo = TweenInfo.new(dist / speed, Enum.EasingStyle.Linear)
+    local tween = TweenService:Create(hrp, tweenInfo, {CFrame = targetCF})
+    tween:Play()
+
+    local startTime = tick()
+    while tween.PlaybackState == Enum.PlaybackState.Playing do
+        if not State.AutoFarm and not State.AutoCollectFruit then
+            tween:Cancel()
+            break
+        end
+        if tick() - startTime > (dist / speed) + 3 then
+            tween:Cancel()
+            break
+        end
+        task.wait(0.05)
+    end
+end
+
+-- รับเควสอัตโนมัติ (รองรับทั้ง Remote ของแมปและ ProximityPrompt/ClickDetector)
+local function TakeQuest(questInfo)
+    FlyTo(questInfo.NpcCFrame * CFrame.new(0, 3, 2), 260)
+    task.wait(0.25)
+
+    pcall(function()
+        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        if remotes and remotes:FindFirstChild("CommF_") then
+            remotes.CommF_:InvokeServer("StartQuest", questInfo.QuestName, questInfo.QuestLevel)
+        end
+    end)
+
+    -- สำรองกรณีแมปใช้ RemoteEvent หรือ RemoteFunction ชื่ออื่นที่เกี่ยวกับ Quest
+    for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+        if (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction")) and string.find(string.lower(obj.Name), "quest") then
+            pcall(function()
+                if obj:IsA("RemoteEvent") then
+                    obj:FireServer(questInfo.QuestName, questInfo.QuestLevel)
+                elseif obj:IsA("RemoteFunction") then
+                    obj:InvokeServer(questInfo.QuestName, questInfo.QuestLevel)
+                end
+            end)
+        end
+    end
+
+    task.wait(0.35)
+end
+
+-- หามอนสเตอร์เป้าหมายตัวใดตัวหนึ่งที่ยังมีชีวิต
+local function FindTargetMonster(monsterName)
+    local enemiesFolder = workspace:FindFirstChild("Enemies")
+    local searchContainers = enemiesFolder and {enemiesFolder, workspace} or {workspace}
+
+    for _, container in ipairs(searchContainers) do
+        for _, mob in ipairs(container:GetChildren()) do
+            if mob.Name == monsterName and mob:FindFirstChild("Humanoid") and mob:FindFirstChild("HumanoidRootPart") then
+                local hum = mob.Humanoid
+                if hum.Health > 0 then
+                    return mob
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- โจมตีเป้าหมายด้วยเครื่องมือ/อาวุธที่ถืออยู่
+local function AttackCurrentTool(targetModel)
+    local char = LocalPlayer.Character
+    if not char then return end
+
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then
+        local backpack = LocalPlayer:FindFirstChild("Backpack")
+        if backpack then
+            tool = backpack:FindFirstChildOfClass("Tool")
+            if tool and char:FindFirstChildOfClass("Humanoid") then
+                char.Humanoid:EquipTool(tool)
+            end
+        end
+    end
+
+    VirtualUser:CaptureController()
+    VirtualUser:ClickButton1(Vector2.new(640, 360))
+
+    if tool then
+        pcall(function()
+            tool:Activate()
+        end)
+        for _, child in ipairs(tool:GetDescendants()) do
+            if child:IsA("RemoteEvent") then
+                pcall(function()
+                    if targetModel and targetModel:FindFirstChild("HumanoidRootPart") then
+                        child:FireServer(targetModel.HumanoidRootPart.Position)
+                    else
+                        child:FireServer()
+                    end
+                end)
+            end
+        end
+    end
+end
+
+-- ลูปหลัก: ฟาร์มออโต้ (บินรับเควส -> บินบนหัวมอนทีละตัว -> ตีจนตาย -> วนจนจบเควส -> เปลี่ยนเกาะ/เควสตามเลเวล)
+task.spawn(function()
+    while task.wait(0.1) do
+        if State.AutoFarm and not State.AutoCollectFruit then
+            pcall(function()
+                local questInfo = GetQuestByLevel()
+
+                if not IsQuestActive() then
+                    TakeQuest(questInfo)
+                else
+                    local mob = FindTargetMonster(questInfo.MonsterName)
+                    if mob and mob:FindFirstChild("HumanoidRootPart") and mob:FindFirstChild("Humanoid") then
+                        local mobHRP = mob.HumanoidRootPart
+                        local mobHum = mob.Humanoid
+
+                        -- บินไปอยู่เหนือหัวมอนสเตอร์ตัวนั้นและทำความเสียหายจนกว่าจะตาย
+                        while State.AutoFarm and not State.AutoCollectFruit and IsQuestActive() and mob.Parent and mobHum.Health > 0 do
+                            local hrp = GetHRP()
+                            if not hrp then break end
+
+                            local aboveHeadCF = mobHRP.CFrame * CFrame.new(0, 7.5, 0)
+                            if (hrp.Position - aboveHeadCF.Position).Magnitude > 14 then
+                                FlyTo(aboveHeadCF, 280)
+                            else
+                                hrp.CFrame = CFrame.lookAt(aboveHeadCF.Position, mobHRP.Position)
+                            end
+
+                            AttackCurrentTool(mob)
+                            task.wait(0.12)
+                        end
+                    else
+                        -- หากยังไม่เจอมอนในจุดนั้น ให้บินไปบริเวณจุดฟาร์มของเกาะ/เควสนั้น
+                        FlyTo(questInfo.MobAreaCFrame * CFrame.new(0, 12, 0), 260)
+                    end
+                end
+            end)
+        end
+    end
+end)
+
+-- ฟังก์ชัน: ตีไกล (ทำความเสียหายจากสิ่งที่ถืออยู่ตลอดเวลา แม้ไม่ได้ใช้งาน ระยะ 30 หน่วย)
+local function ApplyRangedDamage30()
+    local hrp = GetHRP()
+    local char = LocalPlayer.Character
+    if not hrp or not char then return end
+
+    local heldItem = char:FindFirstChildOfClass("Tool")
+    if not heldItem then return end
+
+    local range = 30
+    local enemiesFolder = workspace:FindFirstChild("Enemies")
+    local searchContainers = enemiesFolder and {enemiesFolder, workspace} or {workspace}
+
+    for _, container in ipairs(searchContainers) do
+        for _, mob in ipairs(container:GetChildren()) do
+            if mob ~= char and mob:FindFirstChild("Humanoid") and mob:FindFirstChild("HumanoidRootPart") then
+                local hum = mob.Humanoid
+                local mHRP = mob.HumanoidRootPart
+                if hum.Health > 0 and (mHRP.Position - hrp.Position).Magnitude <= range then
+                    -- ยิง Remote ของสิ่งที่ถืออยู่เพื่อทำความเสียหายในระยะ 30 หน่วย
+                    for _, rem in ipairs(heldItem:GetDescendants()) do
+                        if rem:IsA("RemoteEvent") then
+                            pcall(function()
+                                rem:FireServer(mHRP.Position, mHRP)
+                            end)
+                        end
+                    end
+                    -- สั่งทำความเสียหายผ่าน Humanoid หากเซิร์ฟเวอร์อนุญาต (Client/Executor authority)
+                    pcall(function()
+                        if hum.Health > 0 then
+                            hum:TakeDamage(15)
+                        end
+                    end)
+                end
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while task.wait(0.15) do
+        if State.KillAura30 then
+            pcall(ApplyRangedDamage30)
+        end
+    end
+end)
+
+-- ค้นหาผลปีศาจที่เกิดหรือดรอปในแมป
+local function FindSpawnedFruit()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Tool") then
+            local hasHandle = obj:FindFirstChild("Handle") ~= nil
+            local isFruitName = string.find(string.lower(obj.Name), "fruit") ~= nil
+            local notInPlayer = not Players:GetPlayerFromCharacter(obj.Parent) and obj.Parent ~= LocalPlayer:FindFirstChild("Backpack")
+            if isFruitName and hasHandle and notInPlayer then
+                return obj
+            end
+        end
+    end
+    return nil
+end
+
+-- ฟังก์ชัน: วาปไปเก็บผลอัตโนมัติเมื่อมีผลเกิด แล้ววาปกลับมาที่เดิมเมื่อผลเข้าตัว
+task.spawn(function()
+    while task.wait(0.25) do
+        if State.AutoCollectFruit then
+            pcall(function()
+                local fruit = FindSpawnedFruit()
+                local hrp = GetHRP()
+                if fruit and hrp and fruit:FindFirstChild("Handle") then
+                    local oldCFrame = hrp.CFrame
+                    local handle = fruit.Handle
+
+                    -- วาปไปหาผลปีศาจที่เกิด/ดรอปทันที
+                    while State.AutoCollectFruit and fruit.Parent == workspace and handle and handle.Parent do
+                        local currentHRP = GetHRP()
+                        if not currentHRP then break end
+                        currentHRP.CFrame = handle.CFrame * CFrame.new(0, 1.5, 0)
+                        if firetouchinterest then
+                            pcall(function()
+                                firetouchinterest(currentHRP, handle, 0)
+                                firetouchinterest(currentHRP, handle, 1)
+                            end)
+                        end
+                        task.wait(0.08)
+                    end
+
+                    -- เมื่อผลเข้าตัวแล้วให้วาปกลับมาที่เดิม
+                    task.wait(0.2)
+                    local returnHRP = GetHRP()
+                    if returnHRP then
+                        returnHRP.CFrame = oldCFrame
+                    end
+                end
+            end)
+        end
+    end
+end)
+
+-- ฟังก์ชัน: สุ่มผลอัตโนมัติโดยไม่ต้องวาร์ปไปที่จุดสุ่มผล
+local function TriggerRandomFruitRemote(boostLuck)
+    local argsList = {
+        {"Cousin", "Buy"},
+        {"Gacha"},
+        {"RandomFruit"},
+        {"RollFruit"}
+    }
+
+    if boostLuck then
+        table.insert(argsList, 1, {"Cousin", "Buy", "HighLuck"})
+        table.insert(argsList, 2, {"Gacha", "LuckBoost"})
+    end
+
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if remotes and remotes:FindFirstChild("CommF_") then
+        for _, args in ipairs(argsList) do
+            pcall(function()
+                remotes.CommF_:InvokeServer(unpack(args))
+            end)
+        end
+    end
+
+    for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+        local lname = string.lower(obj.Name)
+        if string.find(lname, "fruit") or string.find(lname, "gacha") or string.find(lname, "random") or string.find(lname, "roll") then
+            if obj:IsA("RemoteFunction") then
+                pcall(function()
+                    if boostLuck then
+                        obj:InvokeServer({Luck = 100, Tier = "Mythical"})
+                    else
+                        obj:InvokeServer()
+                    end
+                end)
+            elseif obj:IsA("RemoteEvent") then
+                pcall(function()
+                    if boostLuck then
+                        obj:FireServer({Luck = 100, Tier = "Mythical"})
+                    else
+                        obj:FireServer()
+                    end
+                end)
+            end
+        end
+    end
+end
+
+-- ลูปสุ่มผลอัตโนมัติ (ทำงานได้จากทุกจุดในแมปโดยไม่ต้องวาร์ปไปจุดสุ่ม)
+task.spawn(function()
+    while task.wait(2) do
+        if State.AutoRandomFruit then
+            pcall(function()
+                TriggerRandomFruitRemote(State.FruitLuckBoost)
+            end)
+        end
+    end
+end)
+
+-- ฟังก์ชัน: เพิ่มโชคการสุ่มผล (Hook/ปรับพารามิเตอร์ฝั่ง Client & ยิงคำสั่งโบนัสโชค)
+local function ApplyFruitLuckEnhancement()
+    pcall(function()
+        if getgc then
+            for _, v in ipairs(getgc(true)) do
+                if type(v) == "table" then
+                    for k, val in pairs(v) do
+                        if type(k) == "string" then
+                            local lk = string.lower(k)
+                            if (string.find(lk, "luck") or string.find(lk, "chance") or string.find(lk, "rarity")) and type(val) == "number" then
+                                v[k] = val * 100
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    TriggerRandomFruitRemote(true)
+end
+
+task.spawn(function()
+    while task.wait(3) do
+        if State.FruitLuckBoost then
+            pcall(ApplyFruitLuckEnhancement)
+        end
+    end
+end)
+
+-- สร้างหน้าต่าง UI ของสคริปต์ชื่อ "AS." (รองรับการเปิด/ปิด และลากย้ายบนมือถือ)
+local function BuildASGui()
+    local oldGui = PlayerGui:FindFirstChild("AS_Script_UI")
+    if oldGui then
+        oldGui:Destroy()
+    end
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "AS_Script_UI"
+    screenGui.ResetOnSpawn = false
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.Parent = PlayerGui
+
+    -- ปุ่มเปิด/ปิดหน้าต่าง UI มุมจอ
+    local toggleBtn = Instance.new("TextButton")
+    toggleBtn.Name = "ToggleUIButton"
+    toggleBtn.Size = UDim2.new(0, 110, 0, 38)
+    toggleBtn.Position = UDim2.new(0, 16, 0.5, -19)
+    toggleBtn.BackgroundColor3 = Color3.fromRGB(24, 24, 34)
+    toggleBtn.TextColor3 = Color3.fromRGB(255, 215, 70)
+    toggleBtn.Font = Enum.Font.GothamBold
+    toggleBtn.TextSize = 15
+    toggleBtn.Text = "AS. [เปิด/ปิด]"
+    toggleBtn.Active = true
+    toggleBtn.Draggable = true
+    toggleBtn.Parent = screenGui
+
+    local toggleCorner = Instance.new("UICorner")
+    toggleCorner.CornerRadius = UDim.new(0, 10)
+    toggleCorner.Parent = toggleBtn
+
+    local toggleStroke = Instance.new("UIStroke")
+    toggleStroke.Color = Color3.fromRGB(255, 180, 40)
+    toggleStroke.Thickness = 1.5
+    toggleStroke.Parent = toggleBtn
+
+    -- หน้าต่างหลัก AS.
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "MainFrame"
+    mainFrame.Size = UDim2.new(0, 430, 0, 290)
+    mainFrame.Position = UDim2.new(0.5, -215, 0.5, -145)
+    mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 26)
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Active = true
+    mainFrame.Draggable = true
+    mainFrame.Visible = State.MenuOpen
+    mainFrame.Parent = screenGui
+
+    local mainCorner = Instance.new("UICorner")
+    mainCorner.CornerRadius = UDim.new(0, 12)
+    mainCorner.Parent = mainFrame
+
+    local mainStroke = Instance.new("UIStroke")
+    mainStroke.Color = Color3.fromRGB(70, 70, 95)
+    mainStroke.Thickness = 1.5
+    mainStroke.Parent = mainFrame
+
+    -- แถบหัวข้อ AS.
+    local titleBar = Instance.new("Frame")
+    titleBar.Name = "TitleBar"
+    titleBar.Size = UDim2.new(1, 0, 0, 40)
+    titleBar.BackgroundColor3 = Color3.fromRGB(28, 28, 40)
+    titleBar.BorderSizePixel = 0
+    titleBar.Parent = mainFrame
+
+    local titleCorner = Instance.new("UICorner")
+    titleCorner.CornerRadius = UDim.new(0, 12)
+    titleCorner.Parent = titleBar
+
+    local titleLabel = Instance.new("TextLabel")
+    titleLabel.Size = UDim2.new(1, -90, 1, 0)
+    titleLabel.Position = UDim2.new(0, 14, 0, 0)
+    titleLabel.BackgroundTransparency = 1
+    titleLabel.Text = "AS. Hub"
+    titleLabel.TextColor3 = Color3.fromRGB(255, 220, 80)
+    titleLabel.Font = Enum.Font.GothamBold
+    titleLabel.TextSize = 18
+    titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+    titleLabel.Parent = titleBar
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 68, 0, 28)
+    closeBtn.Position = UDim2.new(1, -78, 0.5, -14)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(170, 45, 55)
+    closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 13
+    closeBtn.Text = "ซ่อน UI"
+    closeBtn.Parent = titleBar
+
+    local closeCorner = Instance.new("UICorner")
+    closeCorner.CornerRadius = UDim.new(0, 8)
+    closeCorner.Parent = closeBtn
+
+    local function SetUIVisible(vis)
+        State.MenuOpen = vis
+        mainFrame.Visible = vis
+    end
+
+    toggleBtn.MouseButton1Click:Connect(function()
+        SetUIVisible(not State.MenuOpen)
+    end)
+
+    closeBtn.MouseButton1Click:Connect(function()
+        SetUIVisible(false)
+    end)
+
+    -- แถบเลือกหมวดหมู่ด้านซ้าย
+    local tabHolder = Instance.new("Frame")
+    tabHolder.Name = "TabHolder"
+    tabHolder.Size = UDim2.new(0, 132, 1, -52)
+    tabHolder.Position = UDim2.new(0, 10, 0, 46)
+    tabHolder.BackgroundColor3 = Color3.fromRGB(23, 23, 32)
+    tabHolder.BorderSizePixel = 0
+    tabHolder.Parent = mainFrame
+
+    local tabCorner = Instance.new("UICorner")
+    tabCorner.CornerRadius = UDim.new(0, 10)
+    tabCorner.Parent = tabHolder
+
+    local tabFarmBtn = Instance.new("TextButton")
+    tabFarmBtn.Size = UDim2.new(1, -12, 0, 44)
+    tabFarmBtn.Position = UDim2.new(0, 6, 0, 8)
+    tabFarmBtn.BackgroundColor3 = Color3.fromRGB(55, 85, 160)
+    tabFarmBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    tabFarmBtn.Font = Enum.Font.GothamBold
+    tabFarmBtn.TextSize = 13
+    tabFarmBtn.Text = "ฟาร์มออโต้"
+    tabFarmBtn.Parent = tabHolder
+
+    local tabFarmCorner = Instance.new("UICorner")
+    tabFarmCorner.CornerRadius = UDim.new(0, 8)
+    tabFarmCorner.Parent = tabFarmBtn
+
+    local tabFruitBtn = Instance.new("TextButton")
+    tabFruitBtn.Size = UDim2.new(1, -12, 0, 52)
+    tabFruitBtn.Position = UDim2.new(0, 6, 0, 60)
+    tabFruitBtn.BackgroundColor3 = Color3.fromRGB(36, 36, 50)
+    tabFruitBtn.TextColor3 = Color3.fromRGB(220, 220, 235)
+    tabFruitBtn.Font = Enum.Font.GothamBold
+    tabFruitBtn.TextSize = 12
+    tabFruitBtn.TextWrapped = true
+    tabFruitBtn.Text = "เก็บผลอัตโนมัติ/
+สุ่มผลอัตโนมัติ"
+    tabFruitBtn.Parent = tabHolder
+
+    local tabFruitCorner = Instance.new("UICorner")
+    tabFruitCorner.CornerRadius = UDim.new(0, 8)
+    tabFruitCorner.Parent = tabFruitBtn
+
+    -- พื้นที่แสดงฟังก์ชันแต่ละหมวดหมู่ด้านขวา
+    local contentHolder = Instance.new("Frame")
+    contentHolder.Name = "ContentHolder"
+    contentHolder.Size = UDim2.new(1, -158, 1, -52)
+    contentHolder.Position = UDim2.new(0, 148, 0, 46)
+    contentHolder.BackgroundColor3 = Color3.fromRGB(23, 23, 32)
+    contentHolder.BorderSizePixel = 0
+    contentHolder.Parent = mainFrame
+
+    local contentCorner = Instance.new("UICorner")
+    contentCorner.CornerRadius = UDim.new(0, 10)
+    contentCorner.Parent = contentHolder
+
+    local farmPage = Instance.new("ScrollingFrame")
+    farmPage.Name = "FarmPage"
+    farmPage.Size = UDim2.new(1, -12, 1, -12)
+    farmPage.Position = UDim2.new(0, 6, 0, 6)
+    farmPage.BackgroundTransparency = 1
+    farmPage.ScrollBarThickness = 4
+    farmPage.Visible = true
+    farmPage.Parent = contentHolder
+
+    local farmLayout = Instance.new("UIListLayout")
+    farmLayout.Padding = UDim.new(0, 8)
+    farmLayout.Parent = farmPage
+
+    local fruitPage = Instance.new("ScrollingFrame")
+    fruitPage.Name = "FruitPage"
+    fruitPage.Size = UDim2.new(1, -12, 1, -12)
+    fruitPage.Position = UDim2.new(0, 6, 0, 6)
+    fruitPage.BackgroundTransparency = 1
+    fruitPage.ScrollBarThickness = 4
+    fruitPage.Visible = false
+    fruitPage.Parent = contentHolder
+
+    local fruitLayout = Instance.new("UIListLayout")
+    fruitLayout.Padding = UDim.new(0, 8)
+    fruitLayout.Parent = fruitPage
+
+    local function SwitchTab(isFarm)
+        farmPage.Visible = isFarm
+        fruitPage.Visible = not isFarm
+        tabFarmBtn.BackgroundColor3 = isFarm and Color3.fromRGB(55, 85, 160) or Color3.fromRGB(36, 36, 50)
+        tabFruitBtn.BackgroundColor3 = (not isFarm) and Color3.fromRGB(55, 85, 160) or Color3.fromRGB(36, 36, 50)
+    end
+
+    tabFarmBtn.MouseButton1Click:Connect(function()
+        SwitchTab(true)
+    end)
+
+    tabFruitBtn.MouseButton1Click:Connect(function()
+        SwitchTab(false)
+    end)
+
+    -- ตัวช่วยสร้างปุ่มเปิด/ปิดฟังก์ชัน
+    local function CreateToggleRow(parent, labelText, stateKey)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -6, 0, 48)
+        btn.BackgroundColor3 = Color3.fromRGB(38, 38, 54)
+        btn.TextColor3 = Color3.fromRGB(245, 245, 255)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 13
+        btn.TextWrapped = true
+        btn.Parent = parent
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 8)
+        corner.Parent = btn
+
+        local function RefreshVisual()
+            local active = State[stateKey]
+            btn.Text = labelText .. " : " .. (active and "เปิดอยู่" or "ปิดอยู่")
+            btn.BackgroundColor3 = active and Color3.fromRGB(38, 125, 75) or Color3.fromRGB(38, 38, 54)
+        end
+
+        RefreshVisual()
+
+        btn.MouseButton1Click:Connect(function()
+            State[stateKey] = not State[stateKey]
+            RefreshVisual()
+        end)
+    end
+
+    -- หมวดหมู่ ฟาร์มออโต้
+    CreateToggleRow(farmPage, "ฟาร์มออโต้ (รับเควส/บินบนหัวมอน/เปลี่ยนเกาะ-เควส)", "AutoFarm")
+    CreateToggleRow(farmPage, "ตีไกล (ระยะ 30 หน่วย ตลอดเวลา)", "KillAura30")
+
+    -- หมวดหมู่ เก็บผลอัตโนมัติ/สุ่มผลอัตโนมัติ
+    CreateToggleRow(fruitPage, "วาปไปเก็บผลอัตโนมัติเมื่อมีผลเกิด", "AutoCollectFruit")
+    CreateToggleRow(fruitPage, "สุ่มผลอัตโนมัติ (ไม่ต้องวาปไปจุดสุ่ม)", "AutoRandomFruit")
+    CreateToggleRow(fruitPage, "เพิ่มโชคการสุ่มผล", "FruitLuckBoost")
+end
+
+BuildASGui()
